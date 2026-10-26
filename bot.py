@@ -3,12 +3,12 @@ Telegram bot for audio transcription via Yandex SpeechKit.
 Handles voice messages and audio file uploads.
 """
 
+import asyncio
 import io
 import logging
 import os
 import tempfile
 
-import google.generativeai as genai
 from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
@@ -27,28 +27,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 YANDEX_API_KEY = os.getenv("YANDEX_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
 
 MAX_FILE_MB = 20  # Telegram Bot API limit for downloads
 TEXT_AS_FILE_CHARS = 1000  # send as .txt file if longer
-
-
-def format_text(text: str) -> str:
-    """Add punctuation and paragraph breaks using Gemini."""
-    if not GEMINI_API_KEY:
-        return text
-    genai.configure(api_key=GEMINI_API_KEY)
-    model = genai.GenerativeModel(GEMINI_MODEL)
-    prompt = (
-        "Ты редактор текста. Твоя задача — расставить знаки препинания (точки, запятые, вопросительные и восклицательные знаки) "
-        "и разбить текст на абзацы по смыслу. "
-        "Не меняй ни одного слова, не добавляй и не убирай слова. "
-        "Верни только отредактированный текст, без пояснений.\n\n"
-        "Текст:\n" + text
-    )
-    response = model.generate_content(prompt)
-    return response.text
 
 
 def seconds_to_human(seconds: float) -> str:
@@ -64,7 +45,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Привет! Я транскрибирую аудио в текст.\n\n"
         "Просто отправь голосовое сообщение или аудиофайл.\n\n"
         "Поддерживаемые форматы: m4a, mp3, ogg, wav, opus, flac и другие.\n"
-        "Максимальный размер файла: 50 МБ.\n\n"
+        f"Максимальный размер файла: {MAX_FILE_MB} МБ.\n\n"
         "Язык определяется автоматически (русский, английский и др.).\n\n"
         "/help — помощь"
     )
@@ -121,11 +102,10 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         # Get duration and inform user
         try:
             ffmpeg = find_ffmpeg()
-            duration = get_duration(ffmpeg, audio_path)
+            duration = await asyncio.to_thread(get_duration, ffmpeg, audio_path)
             duration_str = seconds_to_human(duration)
-            # ~1.5s per 25s chunk + 2s conversion overhead
-            chunks = max(1, int(duration / 25) + 1)
-            est_seconds = int(chunks * 1.5 + 2)
+            # SpeechKit v3 async: ~3s per minute of audio + ~5s overhead
+            est_seconds = int(duration / 60 * 3 + 5)
             if est_seconds < 10:
                 est_str = "несколько секунд"
             else:
@@ -138,7 +118,10 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await message.reply_text("Транскрибирую...")
 
         try:
-            text = transcribe(audio_path, lang="auto", api_key=YANDEX_API_KEY, verbose=False)
+            # Run in a thread so other users' messages are not blocked
+            text = await asyncio.to_thread(
+                transcribe, audio_path, lang="auto", api_key=YANDEX_API_KEY, verbose=False
+            )
         except Exception as e:
             logger.exception("Transcription error: %s", e)
             await message.reply_text(
@@ -150,12 +133,6 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not text.strip():
         await message.reply_text("Не удалось распознать речь в этом аудио.")
         return
-
-    if GEMINI_API_KEY:
-        try:
-            text = format_text(text)
-        except Exception as e:
-            logger.error("Formatting error: %s", e)
 
     # Send as file if text is long, otherwise as message
     if len(text) > TEXT_AS_FILE_CHARS:
@@ -176,7 +153,7 @@ def main() -> None:
     if not YANDEX_API_KEY:
         raise RuntimeError("YANDEX_API_KEY not set in .env")
 
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
+    app = ApplicationBuilder().token(TELEGRAM_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_audio))
