@@ -1,21 +1,23 @@
 """
 Telegram bot for audio transcription via Yandex SpeechKit.
-Handles voice messages and audio file uploads.
+Handles voice messages, audio and video files, and video links.
 """
 
 import asyncio
 import io
 import logging
 import os
+import re
 import tempfile
 
 from dotenv import load_dotenv
-from telegram import Update
+from telegram import Message, Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 
-from transcribator import transcribe, get_duration, find_ffmpeg
-
 load_dotenv()
+
+from downloader import DownloadError, download_audio  # noqa: E402 (reads env on import)
+from transcribator import transcribe, get_duration, find_ffmpeg  # noqa: E402
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -30,6 +32,7 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
 MAX_FILE_MB = 20  # Telegram Bot API limit for downloads
 TEXT_AS_FILE_CHARS = 1000  # send as .txt file if longer
+URL_RE = re.compile(r"https?://\S+")
 
 
 def seconds_to_human(seconds: float) -> str:
@@ -42,9 +45,11 @@ def seconds_to_human(seconds: float) -> str:
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "Привет! Я транскрибирую аудио в текст.\n\n"
-        "Просто отправь голосовое сообщение или аудиофайл.\n\n"
-        "Поддерживаемые форматы: m4a, mp3, ogg, wav, opus, flac и другие.\n"
+        "Привет! Я транскрибирую аудио и видео в текст.\n\n"
+        "Отправь мне:\n"
+        "— голосовое сообщение или аудиофайл\n"
+        "— видео или кружок\n"
+        "— ссылку на видео: YouTube, Shorts, Instagram, Threads, Facebook, TikTok\n\n"
         f"Максимальный размер файла: {MAX_FILE_MB} МБ.\n\n"
         "Язык определяется автоматически (русский, английский и др.).\n\n"
         "/help — помощь"
@@ -54,88 +59,62 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "Как пользоваться:\n\n"
-        "1. Отправь голосовое сообщение или аудиофайл\n"
+        "1. Отправь голосовое, аудио, видео или ссылку на видео\n"
         "2. Дождись транскрибации\n"
         "3. Получи текст\n\n"
         "Если текст длинный — он придёт как файл .txt, удобный для копирования.\n\n"
         "Поддерживаемые форматы:\n"
-        "m4a, mp3, ogg, opus, wav, flac, wma и другие\n\n"
+        "m4a, mp3, ogg, opus, wav, flac, mp4, mov, webm и другие\n\n"
         "Ограничения:\n"
-        f"— Максимальный размер файла: {MAX_FILE_MB} МБ\n"
+        f"— Максимальный размер файла: {MAX_FILE_MB} МБ "
+        "(для больших видео отправь ссылку)\n"
+        "— Видео по ссылке: до 3 часов\n"
+        "— Закрытые профили и аккаунты не поддерживаются\n"
         "— Язык определяется автоматически\n\n"
         "По вопросам: @sagyndykovmax"
     )
 
 
-async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.message
-
-    if message.voice:
-        tg_file_obj = message.voice
-        ext = ".ogg"
-        file_size = tg_file_obj.file_size
-    elif message.audio:
-        tg_file_obj = message.audio
-        name = tg_file_obj.file_name or "audio.mp3"
-        ext = os.path.splitext(name)[1] or ".mp3"
-        file_size = tg_file_obj.file_size
-    else:
-        return
-
-    # Check file size
-    if file_size and file_size > MAX_FILE_MB * 1024 * 1024:
-        size_mb = file_size / 1024 / 1024
+async def transcribe_and_reply(message: Message, media_path: str, title: str = "") -> None:
+    """Report duration, transcribe the file and send the text back."""
+    try:
+        ffmpeg = find_ffmpeg()
+        duration = await asyncio.to_thread(get_duration, ffmpeg, media_path)
+        duration_str = seconds_to_human(duration)
+        # SpeechKit v3 async: ~3s per minute of audio + ~5s overhead
+        est_seconds = int(duration / 60 * 3 + 5)
+        if est_seconds < 10:
+            est_str = "несколько секунд"
+        else:
+            est_str = f"~{seconds_to_human(est_seconds)}"
         await message.reply_text(
-            f"Файл слишком большой ({size_mb:.1f} МБ). Максимум — {MAX_FILE_MB} МБ.\n\n"
-            "Как уменьшить файл:\n"
-            "1. На iPhone: запись → поделиться → сохранить через голосовые сообщения\n"
-            "2. Разбейте запись на части по 15-20 минут\n"
-            "3. Используйте приложение Voice Recorder вместо стандартного"
+            f"Длительность: {duration_str}\n"
+            f"Транскрибирую, это займёт {est_str}..."
+        )
+    except Exception:
+        await message.reply_text("Транскрибирую...")
+
+    try:
+        # Run in a thread so other users' messages are not blocked
+        text = await asyncio.to_thread(
+            transcribe, media_path, lang="auto", api_key=YANDEX_API_KEY, verbose=False
+        )
+    except Exception as e:
+        logger.exception("Transcription error: %s", e)
+        await message.reply_text(
+            "Не удалось обработать файл. "
+            "Убедитесь что он не повреждён и попробуйте ещё раз."
         )
         return
 
-    with tempfile.TemporaryDirectory() as tmp:
-        audio_path = os.path.join(tmp, f"audio{ext}")
-        tg_file = await tg_file_obj.get_file()
-        await tg_file.download_to_drive(audio_path)
-
-        # Get duration and inform user
-        try:
-            ffmpeg = find_ffmpeg()
-            duration = await asyncio.to_thread(get_duration, ffmpeg, audio_path)
-            duration_str = seconds_to_human(duration)
-            # SpeechKit v3 async: ~3s per minute of audio + ~5s overhead
-            est_seconds = int(duration / 60 * 3 + 5)
-            if est_seconds < 10:
-                est_str = "несколько секунд"
-            else:
-                est_str = f"~{seconds_to_human(est_seconds)}"
-            await message.reply_text(
-                f"Длительность: {duration_str}\n"
-                f"Транскрибирую, это займёт {est_str}..."
-            )
-        except Exception:
-            await message.reply_text("Транскрибирую...")
-
-        try:
-            # Run in a thread so other users' messages are not blocked
-            text = await asyncio.to_thread(
-                transcribe, audio_path, lang="auto", api_key=YANDEX_API_KEY, verbose=False
-            )
-        except Exception as e:
-            logger.exception("Transcription error: %s", e)
-            await message.reply_text(
-                "Не удалось обработать аудио. "
-                "Убедитесь что файл не повреждён и попробуйте ещё раз."
-            )
-            return
-
     if not text.strip():
-        await message.reply_text("Не удалось распознать речь в этом аудио.")
+        await message.reply_text("Не удалось распознать речь в этом файле.")
         return
 
     # Send as file if text is long, otherwise as message
     if len(text) > TEXT_AS_FILE_CHARS:
+        if title:
+            text = f"{title}\n\n{text}"
         file_bytes = io.BytesIO(text.encode("utf-8"))
         file_bytes.name = "transcription.txt"
         await message.reply_document(
@@ -147,6 +126,71 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await message.reply_text(text)
 
 
+async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+
+    if message.voice:
+        tg_file_obj, ext = message.voice, ".ogg"
+    elif message.video_note:
+        tg_file_obj, ext = message.video_note, ".mp4"
+    elif message.audio or message.video or message.document:
+        tg_file_obj = message.audio or message.video or message.document
+        name = getattr(tg_file_obj, "file_name", None) or ""
+        ext = os.path.splitext(name)[1] or (".mp4" if message.video else ".mp3")
+    else:
+        return
+
+    # Check file size
+    file_size = tg_file_obj.file_size
+    if file_size and file_size > MAX_FILE_MB * 1024 * 1024:
+        size_mb = file_size / 1024 / 1024
+        await message.reply_text(
+            f"Файл слишком большой ({size_mb:.1f} МБ). Максимум — {MAX_FILE_MB} МБ.\n\n"
+            "Что можно сделать:\n"
+            "1. Если это видео из интернета — отправьте ссылку на него\n"
+            "2. Разбейте запись на части по 15-20 минут\n"
+            "3. Для голосовых на iPhone: запись → поделиться → сохранить через голосовые сообщения"
+        )
+        return
+
+    with tempfile.TemporaryDirectory() as tmp:
+        media_path = os.path.join(tmp, f"media{ext}")
+        tg_file = await tg_file_obj.get_file()
+        await tg_file.download_to_drive(media_path)
+        await transcribe_and_reply(message, media_path)
+
+
+async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    match = URL_RE.search(message.text or "")
+    if not match:
+        return
+    url = match.group(0)
+
+    status = await message.reply_text("Скачиваю видео...")
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            media_path, title = await asyncio.to_thread(download_audio, url, tmp)
+        except DownloadError as e:
+            await status.edit_text(str(e))
+            return
+        except Exception as e:
+            logger.exception("Download error for %s: %s", url, e)
+            await status.edit_text(
+                "Не удалось скачать видео по ссылке. "
+                "Проверьте, что ссылка открывается, или скачайте видео и отправьте его файлом."
+            )
+            return
+        await status.delete()
+        await transcribe_and_reply(message, media_path, title)
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "Отправьте голосовое, аудио, видео или ссылку на видео — я переведу речь в текст."
+    )
+
+
 def main() -> None:
     if not TELEGRAM_TOKEN:
         raise RuntimeError("TELEGRAM_BOT_TOKEN not set in .env")
@@ -156,7 +200,13 @@ def main() -> None:
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
-    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_audio))
+    media_filter = (
+        filters.VOICE | filters.AUDIO | filters.VIDEO | filters.VIDEO_NOTE
+        | filters.Document.AUDIO | filters.Document.VIDEO
+    )
+    app.add_handler(MessageHandler(media_filter, handle_media))
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(URL_RE), handle_link))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
     logger.info("Bot started")
     app.run_polling(drop_pending_updates=True)
