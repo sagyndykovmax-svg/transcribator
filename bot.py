@@ -51,7 +51,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "— видео или кружок\n"
         "— ссылку на видео: YouTube, Shorts, Instagram, Threads, Facebook, TikTok\n\n"
         f"Максимальный размер файла: {MAX_FILE_MB} МБ.\n\n"
-        "Язык определяется автоматически (русский, английский и др.).\n\n"
+        "Язык определяется автоматически (русский, английский и др.), "
+        "в тексте — тайм-коды [мм:сс] к каждой фразе.\n\n"
         "/help — помощь"
     )
 
@@ -70,7 +71,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "(для больших видео отправь ссылку)\n"
         "— Видео по ссылке: до 3 часов\n"
         "— Закрытые профили и аккаунты не поддерживаются\n"
-        "— Язык определяется автоматически\n\n"
+        "— Язык определяется автоматически, один на всю запись: если в записи "
+        "смешаны языки, вторая часть может прийти переводом\n\n"
         "По вопросам: @sagyndykovmax"
     )
 
@@ -81,8 +83,10 @@ async def transcribe_and_reply(message: Message, media_path: str, title: str = "
         ffmpeg = find_ffmpeg()
         duration = await asyncio.to_thread(get_duration, ffmpeg, media_path)
         duration_str = seconds_to_human(duration)
-        # SpeechKit v3 async: ~3s per minute of audio + ~5s overhead
-        est_seconds = int(duration / 60 * 3 + 5)
+        # Groq Whisper: ~1s per minute of audio + upload; SpeechKit fallback
+        # (no GROQ_API_KEY) is slower, ~3s per minute.
+        per_minute = 1 if os.getenv("GROQ_API_KEY") else 3
+        est_seconds = int(duration / 60 * per_minute + 5)
         if est_seconds < 10:
             est_str = "несколько секунд"
         else:

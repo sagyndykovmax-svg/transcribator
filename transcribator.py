@@ -1,11 +1,16 @@
 """
-Transcribator — audio transcription via Yandex SpeechKit.
+Transcribator — audio transcription with timestamps.
 
 Usage:
     python transcribator.py <audio_file> [--lang ru-RU] [--output result.txt]
 
-The audio is converted to OGG/Opus and sent to the Yandex SpeechKit v3
-asynchronous recognition API, which returns text with punctuation.
+The audio is converted to OGG/Opus and sent to Groq Whisper (whisper-large-v3)
+when GROQ_API_KEY is set: it detects the language by itself (English,
+Russian, mixed) and returns per-phrase timestamps, so the result reads
+"[01:26] text". Without the key, or if Groq fails, it falls back to the
+Yandex SpeechKit v3 async API (plain paragraphs, no timestamps). SpeechKit's
+own "auto" language mode mangled English into Cyrillic ("For the host's
+position" → "Фаде Хосе Спозишн"), which is why Whisper goes first.
 """
 
 import argparse
@@ -164,6 +169,91 @@ def join_paragraphs(utterances: list[str]) -> str:
     return "\n\n".join(paragraphs)
 
 
+# ---------- Groq Whisper (primary): language auto-detect + timestamps ----------
+
+GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_MODEL = "whisper-large-v3"
+# Groq takes files up to 25 MB; 24 kbit/s Opus is ~11 MB per hour, so cut
+# longer recordings into hour-long pieces and shift their timestamps.
+CHUNK_SECONDS = 60 * 60
+
+LANGUAGE_NAMES = {
+    "english": "английский", "russian": "русский", "kyrgyz": "кыргызский",
+    "kazakh": "казахский", "uzbek": "узбекский", "arabic": "арабский",
+    "turkish": "турецкий",
+}
+
+
+def fmt_timestamp(seconds: float) -> str:
+    s = int(seconds)
+    h, rem = divmod(s, 3600)
+    m, s = divmod(rem, 60)
+    return f"[{h}:{m:02d}:{s:02d}]" if h else f"[{m:02d}:{s:02d}]"
+
+
+def cut_chunk(ffmpeg: str, opus_path: str, start: float, out_path: str) -> None:
+    cmd = [ffmpeg, "-y", "-ss", str(start), "-t", str(CHUNK_SECONDS),
+           "-i", opus_path, "-c", "copy", out_path]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg chunking failed:\n{result.stderr}")
+
+
+def groq_transcribe(groq_key: str, path: str, lang: str) -> tuple[list[tuple[float, str]], str]:
+    """One file → ([(start_sec, text)], detected language)."""
+    data = {"model": GROQ_MODEL, "response_format": "verbose_json"}
+    if lang != "auto":
+        data["language"] = lang.split("-")[0].lower()  # ru-RU → ru
+    last_error = ""
+    for attempt in range(4):
+        with open(path, "rb") as f:
+            try:
+                resp = requests.post(
+                    GROQ_URL,
+                    headers={"Authorization": f"Bearer {groq_key}"},
+                    data=data,
+                    files={"file": (os.path.basename(path), f, "audio/ogg")},
+                    timeout=300,
+                )
+            except requests.RequestException as e:
+                last_error = f"network error: {e}"
+                time.sleep(2 ** attempt)
+                continue
+        if resp.status_code == 200:
+            body = resp.json()
+            segments = [
+                (float(seg.get("start", 0)), (seg.get("text") or "").strip())
+                for seg in body.get("segments") or []
+            ]
+            return [s for s in segments if s[1]], body.get("language") or ""
+        last_error = f"Groq error {resp.status_code}: {resp.text[:300]}"
+        if resp.status_code == 429 or resp.status_code >= 500:
+            time.sleep(2 ** attempt)
+            continue
+        break
+    raise RuntimeError(last_error)
+
+
+def transcribe_with_timestamps(ffmpeg: str, opus_path: str, lang: str, groq_key: str) -> str:
+    duration = get_duration(ffmpeg, opus_path)
+    lines: list[str] = []
+    detected = ""
+    with tempfile.TemporaryDirectory() as tmp:
+        start = 0.0
+        while start < duration:
+            if duration <= CHUNK_SECONDS:
+                piece = opus_path
+            else:
+                piece = os.path.join(tmp, f"chunk_{int(start)}.ogg")
+                cut_chunk(ffmpeg, opus_path, start, piece)
+            segments, language = groq_transcribe(groq_key, piece, lang)
+            detected = detected or language
+            lines += [f"{fmt_timestamp(start + t)} {text}" for t, text in segments]
+            start += CHUNK_SECONDS
+    header = LANGUAGE_NAMES.get(detected.lower(), detected)
+    return (f"Язык: {header}\n\n" if header else "") + "\n".join(lines)
+
+
 def transcribe(audio_path: str, lang: str, api_key: str, verbose: bool = True) -> str:
     ffmpeg = find_ffmpeg()
 
@@ -176,6 +266,14 @@ def transcribe(audio_path: str, lang: str, api_key: str, verbose: bool = True) -
         if verbose:
             duration = get_duration(ffmpeg, audio_path)
             print(f"Duration: {duration:.1f}s — recognizing...")
+
+        groq_key = os.getenv("GROQ_API_KEY")
+        if groq_key:
+            try:
+                return transcribe_with_timestamps(ffmpeg, opus_path, lang, groq_key)
+            except Exception as e:
+                print(f"Groq Whisper failed ({e}); falling back to SpeechKit",
+                      file=sys.stderr)
 
         utterances = recognize(api_key, opus_path, lang)
 
