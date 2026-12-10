@@ -1,4 +1,5 @@
 .env
+eval/data/
 __pycache__/
 *.pyc
 *.txt
