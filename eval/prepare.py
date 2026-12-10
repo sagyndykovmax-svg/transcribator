@@ -34,7 +34,8 @@ LANGS = {"ky", "ru", "mix"}
 MIN_CLIP, MAX_CLIP, DROP_TAIL = 20.0, 60.0, 5.0
 
 sys.path.insert(0, str(ROOT.parent))
-from transcribator import convert_to_opus, find_ffmpeg, get_duration  # noqa: E402
+from transcribator import (  # noqa: E402
+    convert_to_opus, find_ffmpeg, get_duration, silence_midpoints)
 
 
 def read_manifest() -> list[dict]:
@@ -49,16 +50,6 @@ def write_manifest(rows: list[dict]) -> None:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         w.writeheader()
         w.writerows(rows)
-
-
-def silence_midpoints(ffmpeg: str, path: Path) -> list[float]:
-    cmd = [ffmpeg, "-i", str(path), "-af", "silencedetect=noise=-35dB:d=0.3",
-           "-f", "null", "-"]
-    err = subprocess.run(cmd, capture_output=True, text=True,
-                         encoding="utf-8", errors="replace").stderr
-    starts = [float(x) for x in re.findall(r"silence_start: ([\d.]+)", err)]
-    ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", err)]
-    return [(s + e) / 2 for s, e in zip(starts, ends)]
 
 
 def plan_cuts(duration: float, pauses: list[float]) -> list[tuple[float, float]]:
@@ -91,7 +82,7 @@ def cmd_split(_args) -> None:
             continue
         duration = get_duration(ffmpeg, str(src))
         stem = re.sub(r"\W+", "_", src.stem).strip("_") or "rec"
-        cuts = plan_cuts(duration, silence_midpoints(ffmpeg, src))
+        cuts = plan_cuts(duration, silence_midpoints(ffmpeg, str(src)))
         for i, (start, end) in enumerate(cuts, 1):
             clip_id = f"{stem}_{i:02d}"
             out = AUDIO / f"{clip_id}.wav"

@@ -17,6 +17,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -254,8 +255,164 @@ def transcribe_with_timestamps(ffmpeg: str, opus_path: str, lang: str, groq_key:
     return (f"Язык: {header}\n\n" if header else "") + "\n".join(lines)
 
 
-def transcribe(audio_path: str, lang: str, api_key: str, verbose: bool = True) -> str:
+# ---------- Gemini 3.5 Transcribe: Kyrgyz (Whisper has no Kyrgyz at all) ----------
+
+GEMINI_URL = "https://generativelanguage.googleapis.com"
+GEMINI_MODEL = "models/gemini-3.5-transcribe"
+# Gemini drops long stretches of speech in 17-minute pieces; 5 minutes held up.
+GEMINI_CHUNK_SECONDS = 5 * 60
+
+
+class GeminiQuotaError(RuntimeError):
+    """Daily quota is used up: retrying today will not help."""
+
+
+def silence_midpoints(ffmpeg: str, path: str) -> list[float]:
+    cmd = [ffmpeg, "-i", path, "-af", "silencedetect=noise=-35dB:d=0.3", "-f", "null", "-"]
+    err = subprocess.run(cmd, capture_output=True, text=True,
+                         encoding="utf-8", errors="replace").stderr
+    starts = [float(x) for x in re.findall(r"silence_start: ([\d.]+)", err)]
+    ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", err)]
+    return [(s + e) / 2 for s, e in zip(starts, ends)]
+
+
+def gemini_upload(key: str, path: str) -> dict:
+    data = Path(path).read_bytes()
+    start = requests.post(
+        f"{GEMINI_URL}/upload/v1beta/files",
+        headers={"x-goog-api-key": key, "X-Goog-Upload-Protocol": "resumable",
+                 "X-Goog-Upload-Command": "start",
+                 "X-Goog-Upload-Header-Content-Length": str(len(data)),
+                 "X-Goog-Upload-Header-Content-Type": "audio/ogg"},
+        json={"file": {"display_name": "audio"}}, timeout=60)
+    start.raise_for_status()
+    f = requests.post(start.headers["x-goog-upload-url"],
+                      headers={"X-Goog-Upload-Command": "upload, finalize",
+                               "X-Goog-Upload-Offset": "0"},
+                      data=data, timeout=600).json()["file"]
+    while f.get("state") == "PROCESSING":
+        time.sleep(2)
+        f = requests.get(f"{GEMINI_URL}/v1beta/{f['name']}",
+                         headers={"x-goog-api-key": key}, timeout=60).json()
+    return f
+
+
+def gemini_words(key: str, path: str, offset: float,
+                 languages: list[str]) -> list[tuple[float, float, str]]:
+    """One piece → [(start, end, word with trailing punctuation)], shifted by offset."""
+    f = gemini_upload(key, path)
+    config = {"language_codes": languages,
+              "mode": {"type": "verbatim", "timestamp_granularities": ["word"]}}
+    body = {"model": GEMINI_MODEL,
+            "input": [{"type": "audio", "uri": f["uri"], "mime_type": "audio/ogg"}],
+            "generation_config": {"transcription_config": config}}
+    try:
+        for attempt in range(8):
+            resp = requests.post(f"{GEMINI_URL}/v1beta/interactions",
+                                 headers={"x-goog-api-key": key}, json=body, timeout=900)
+            if resp.status_code == 200:
+                break
+            if resp.status_code == 429 and "per day" in resp.text:
+                raise GeminiQuotaError(resp.text[:300])
+            if resp.status_code in (429, 500, 503):
+                # free tier: 10k audio tokens (~6.5 min) per minute
+                time.sleep(30)
+                continue
+            raise RuntimeError(f"Gemini error {resp.status_code}: {resp.text[:300]}")
+        else:
+            raise RuntimeError(f"Gemini: too many retries ({resp.status_code})")
+    finally:
+        requests.delete(f"{GEMINI_URL}/v1beta/{f['name']}",
+                        headers={"x-goog-api-key": key}, timeout=60)
+
+    words = []
+    for step in resp.json().get("steps") or []:
+        for content in step.get("content") or []:
+            raw = (content.get("text") or "").encode("utf-8")
+            anns = [a for a in content.get("annotations") or [] if a.get("type") == "word_info"]
+            for i, a in enumerate(anns):
+                # start_index is a UTF-8 byte offset; slicing up to the next
+                # word keeps the punctuation the model put after this one
+                stop = anns[i + 1]["start_index"] if i + 1 < len(anns) else len(raw)
+                text = raw[a["start_index"]:stop].decode("utf-8", "ignore").strip()
+                words.append((offset + float(a["start_offset"].rstrip("s")),
+                              offset + float(a["end_offset"].rstrip("s")), text))
+    return words
+
+
+def group_phrases(words: list[tuple[float, float, str]]) -> list[tuple[float, float, str]]:
+    """Words → phrases: break on a pause, a sentence end, or after 20 s."""
+    phrases, current, start, end = [], [], 0.0, 0.0
+    for s, e, w in words:
+        if current and (s - end > 1.5 or s - start > 20):
+            phrases.append((start, end, " ".join(current)))
+            current = []
+        if not current:
+            start = s
+        current.append(w)
+        end = e
+        if re.search(r"[.?!…]$", w) and s - start > 4:
+            phrases.append((start, end, " ".join(current)))
+            current = []
+    if current:
+        phrases.append((start, end, " ".join(current)))
+    return phrases
+
+
+def transcribe_gemini(ffmpeg: str, opus_path: str, key: str,
+                      passes: list[list[str]], progress=None) -> str:
+    """Each pass is a language_codes list; later passes only fill the gaps of earlier ones.
+
+    The language list acts as a filter: with ky-KG Russian speech is dropped,
+    with auto-detect Kyrgyz is dropped. So mixed speech needs [["ky-KG"], []].
+    """
+    duration = get_duration(ffmpeg, opus_path)
+    pauses = silence_midpoints(ffmpeg, opus_path)
+    cuts = [0.0]
+    while duration - cuts[-1] > GEMINI_CHUNK_SECONDS + 30:
+        target = cuts[-1] + GEMINI_CHUNK_SECONDS
+        near = [p for p in pauses if abs(p - target) < 20]
+        cuts.append(min(near, key=lambda p: abs(p - target)) if near else target)
+    cuts.append(duration)
+
+    results: list[list[tuple[float, float, str]]] = [[] for _ in passes]
+    total, done = len(passes) * (len(cuts) - 1), 0
+    with tempfile.TemporaryDirectory() as tmp:
+        for start, end in zip(cuts, cuts[1:]):
+            piece = os.path.join(tmp, f"chunk_{int(start)}.ogg")
+            cmd = [ffmpeg, "-y", "-ss", str(start), "-to", str(end),
+                   "-i", opus_path, "-c", "copy", piece]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode != 0:
+                raise RuntimeError(f"ffmpeg chunking failed:\n{result.stderr}")
+            for i, languages in enumerate(passes):
+                results[i] += group_phrases(gemini_words(key, piece, start, languages))
+                done += 1
+                if progress:
+                    progress(done, total)
+
+    phrases = results[0]
+    for extra in results[1:]:
+        def covered(s: float, e: float, base=list(phrases)) -> bool:
+            overlap = sum(max(0.0, min(e, pe) - max(s, ps)) for ps, pe, _ in base)
+            return overlap > 0.3 * max(e - s, 0.5)
+        phrases = phrases + [p for p in extra if not covered(p[0], p[1])]
+
+    lines = []
+    for s, _, text in sorted(phrases):
+        line = f"{fmt_timestamp(s)} {text}"
+        if not lines or lines[-1] != line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def transcribe(audio_path: str, lang: str, api_key: str, verbose: bool = True,
+               progress=None) -> str:
+    """lang "ky" → Gemini only; otherwise Groq Whisper → Gemini → SpeechKit,
+    each tried only if its key is set. progress(done, total) reports Gemini chunks."""
     ffmpeg = find_ffmpeg()
+    gemini_key = os.getenv("GEMINI_API_KEY")
+    groq_key = os.getenv("GROQ_API_KEY")
 
     with tempfile.TemporaryDirectory() as tmp:
         if verbose:
@@ -267,17 +424,31 @@ def transcribe(audio_path: str, lang: str, api_key: str, verbose: bool = True) -
             duration = get_duration(ffmpeg, audio_path)
             print(f"Duration: {duration:.1f}s — recognizing...")
 
-        groq_key = os.getenv("GROQ_API_KEY")
+        if lang == "ky":
+            if not gemini_key:
+                raise RuntimeError("Для кыргызского нужен ключ Gemini.")
+            text = transcribe_gemini(ffmpeg, opus_path, gemini_key, [["ky-KG"], []], progress)
+            return f"Язык: кыргызский\n\n{text}" if text else ""
+
+        if not (groq_key or gemini_key or api_key):
+            raise RuntimeError("Не задан ни один ключ API (Groq, Gemini или Yandex).")
+        errors = []
         if groq_key:
             try:
                 return transcribe_with_timestamps(ffmpeg, opus_path, lang, groq_key)
             except Exception as e:
-                print(f"Groq Whisper failed ({e}); falling back to SpeechKit",
-                      file=sys.stderr)
-
-        utterances = recognize(api_key, opus_path, lang)
-
-    return join_paragraphs(utterances)
+                errors.append(f"Groq: {e}")
+                print(f"Groq Whisper failed ({e}); trying the next engine", file=sys.stderr)
+        if gemini_key:
+            try:
+                codes = [] if lang == "auto" else [lang]
+                return transcribe_gemini(ffmpeg, opus_path, gemini_key, [codes], progress)
+            except Exception as e:
+                errors.append(f"Gemini: {e}")
+                print(f"Gemini failed ({e}); trying the next engine", file=sys.stderr)
+        if api_key:
+            return join_paragraphs(recognize(api_key, opus_path, lang))
+        raise RuntimeError("; ".join(errors))
 
 
 def main():

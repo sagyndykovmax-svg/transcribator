@@ -1,5 +1,5 @@
 """
-Telegram bot for audio transcription via Yandex SpeechKit.
+Telegram bot for audio transcription (Groq Whisper, Gemini for Kyrgyz, SpeechKit fallback).
 Handles voice messages, audio and video files, and video links.
 """
 
@@ -17,7 +17,7 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, fil
 load_dotenv()
 
 from downloader import DownloadError, download_audio  # noqa: E402 (reads env on import)
-from transcribator import transcribe, get_duration, find_ffmpeg  # noqa: E402
+from transcribator import GeminiQuotaError, transcribe, get_duration, find_ffmpeg  # noqa: E402
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -53,6 +53,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"Максимальный размер файла: {MAX_FILE_MB} МБ.\n\n"
         "Язык определяется автоматически (русский, английский и др.), "
         "в тексте — тайм-коды [мм:сс] к каждой фразе.\n\n"
+        "/ky — режим для кыргызской речи (в том числе вперемешку с русским)\n"
+        "/auto — обратно к автоопределению\n"
         "/help — помощь"
     )
 
@@ -73,11 +75,29 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "— Закрытые профили и аккаунты не поддерживаются\n"
         "— Язык определяется автоматически, один на всю запись: если в записи "
         "смешаны языки, вторая часть может прийти переводом\n\n"
+        "Кыргызский: включи /ky перед отправкой записи. Режим запоминается, "
+        "выключить — /auto. Распознаёт кыргызскую и русскую речь, но работает "
+        "медленнее (длинная запись — до нескольких минут на 10 минут аудио) "
+        "и с дневным лимитом.\n\n"
         "По вопросам: @sagyndykovmax"
     )
 
 
-async def transcribe_and_reply(message: Message, media_path: str, title: str = "") -> None:
+async def cmd_ky(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.chat_data["lang"] = "ky"
+    await update.message.reply_text(
+        "Режим: кыргызский. Отправь запись — распознаю кыргызскую и русскую речь.\n"
+        "Вернуться к автоопределению: /auto"
+    )
+
+
+async def cmd_auto(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.chat_data["lang"] = "auto"
+    await update.message.reply_text("Режим: автоопределение языка.")
+
+
+async def transcribe_and_reply(message: Message, media_path: str, lang: str,
+                               title: str = "") -> None:
     """Report duration, transcribe the file and send the text back."""
     try:
         ffmpeg = find_ffmpeg()
@@ -85,7 +105,11 @@ async def transcribe_and_reply(message: Message, media_path: str, title: str = "
         duration_str = seconds_to_human(duration)
         # Groq Whisper: ~1s per minute of audio + upload; SpeechKit fallback
         # (no GROQ_API_KEY) is slower, ~3s per minute.
-        per_minute = 1 if os.getenv("GROQ_API_KEY") else 3
+        # Gemini (Kyrgyz): two passes under a ~6.5 min-of-audio-per-minute limit
+        if lang == "ky":
+            per_minute = 20
+        else:
+            per_minute = 1 if os.getenv("GROQ_API_KEY") else 3
         est_seconds = int(duration / 60 * per_minute + 5)
         if est_seconds < 10:
             est_str = "несколько секунд"
@@ -101,8 +125,15 @@ async def transcribe_and_reply(message: Message, media_path: str, title: str = "
     try:
         # Run in a thread so other users' messages are not blocked
         text = await asyncio.to_thread(
-            transcribe, media_path, lang="auto", api_key=YANDEX_API_KEY, verbose=False
+            transcribe, media_path, lang=lang, api_key=YANDEX_API_KEY, verbose=False
         )
+    except GeminiQuotaError:
+        logger.warning("Gemini daily quota exhausted")
+        await message.reply_text(
+            "Дневной лимит распознавания кыргызского исчерпан, он обновится завтра. "
+            "Можно попробовать /auto, но кыргызская речь там распознаётся плохо."
+        )
+        return
     except Exception as e:
         logger.exception("Transcription error: %s", e)
         await message.reply_text(
@@ -161,7 +192,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         media_path = os.path.join(tmp, f"media{ext}")
         tg_file = await tg_file_obj.get_file()
         await tg_file.download_to_drive(media_path)
-        await transcribe_and_reply(message, media_path)
+        await transcribe_and_reply(message, media_path, context.chat_data.get("lang", "auto"))
 
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -186,7 +217,8 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             return
         await status.delete()
-        await transcribe_and_reply(message, media_path, title)
+        await transcribe_and_reply(message, media_path,
+                                   context.chat_data.get("lang", "auto"), title)
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -204,6 +236,8 @@ def main() -> None:
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("ky", cmd_ky))
+    app.add_handler(CommandHandler("auto", cmd_auto))
     media_filter = (
         filters.VOICE | filters.AUDIO | filters.VIDEO | filters.VIDEO_NOTE
         | filters.Document.AUDIO | filters.Document.VIDEO
