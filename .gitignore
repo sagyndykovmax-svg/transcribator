@@ -1,5 +1,8 @@
 .env
+eval/data/
+.venv/
 __pycache__/
 *.pyc
 *.txt
 !requirements.txt
+!requirements-desktop.txt
