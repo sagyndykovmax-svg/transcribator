@@ -33,14 +33,22 @@ MEDIA_EXT = {".mp3", ".m4a", ".ogg", ".opus", ".oga", ".wav", ".flac", ".aac", "
              ".amr", ".mp4", ".mov", ".mkv", ".webm", ".avi", ".3gp", ".m4v"}
 MEDIA_TYPES = [("Аудио и видео", " ".join(f"*{e}" for e in sorted(MEDIA_EXT))),
                ("Все файлы", "*.*")]
-MODES = {"Автоопределение": "auto", "Кыргызский + русский": "ky"}
+# ru-RU / en-US suit all engines: Groq takes the "ru" part, Gemini and SpeechKit the full code
+MODES = {"Авто": "auto", "Русский": "ru-RU", "English": "en-US",
+         "Кыргызский и смесь": "ky"}
 MODE_HINTS = {
-    "auto": "Русский, английский и другие. Groq Whisper, быстро: ~1 с на минуту записи. "
-            "Если Groq недоступен, распознаёт Gemini.",
-    "ky": "Gemini: кыргызская речь, в том числе вперемешку с русским. "
-          "Медленнее (~20 с на минуту), бесплатно — около часа записей в день.",
+    "auto": "Сам определяет язык: русский, английский и ещё около 100 языков. Быстро, "
+            "~1 с на минуту записи. Язык один на всю запись, по первым секундам: "
+            "если языки смешаны, выберите «Кыргызский и смесь».",
+    "ru-RU": "Вся запись распознаётся как русская. Для одноязычных записей: надёжнее "
+             "«Авто», если в начале звучит другой язык или сильный акцент.",
+    "en-US": "Вся запись распознаётся как английская: звонки, лекции, интервью. "
+             "Для одноязычных записей: надёжнее «Авто», если в начале звучит русский.",
+    "ky": "Кыргызский, русский и английский вперемешку — каждый кусок на своём языке "
+          "(Gemini). Медленнее (~20 с на минуту), бесплатно — около часа записей в день.",
 }
 
+THEMES = {"Как в Windows": "system", "Светлая": "light", "Тёмная": "dark"}
 ACCENT = ("#2563eb", "#3b82f6")
 MUTED = ("#6b7280", "#9ca3af")
 CARD = ("#ffffff", "#1f2937")
@@ -75,7 +83,7 @@ PROVIDERS = [
                "Нажмите «Проверить», затем «Сохранить»."]},
     {"env": "GEMINI_API_KEY", "name": "Google Gemini",
      "about": "Бесплатно, с дневным лимитом (около часа кыргызских записей в день). "
-              "Нужен для кыргызского, а ещё подстраховывает Groq.",
+              "Нужен для кыргызского и записей со смесью языков, а ещё подстраховывает Groq.",
      "url": "https://aistudio.google.com/apikey", "check": check_gemini,
      "steps": ["Нажмите «Открыть сайт» — откроется Google AI Studio.",
                "Войдите в свой Google-аккаунт (тот же, что для Gmail или YouTube).",
@@ -370,6 +378,8 @@ class App:
         self.stop_requested = False
         settings = self.load_settings()
         self.keys: dict = settings.get("keys", {})
+        self.theme = settings.get("theme", "system")
+        ctk.set_appearance_mode(self.theme)
         apply_keys(self.keys)
 
         self.font = ctk.CTkFont(family="Segoe UI", size=13)
@@ -395,6 +405,15 @@ class App:
                       fg_color="transparent", border_width=1,
                       text_color=("#111827", "#e5e7eb"), border_color=("#cbd5e1", "#4b5563"),
                       command=self.open_keys).pack(side="right")
+        self.theme_menu = ctk.CTkOptionMenu(
+            head, values=list(THEMES), font=self.font, dropdown_font=self.font,
+            width=150, height=32, command=self.on_theme, fg_color=CARD,
+            button_color=CARD, button_hover_color=("#e5e7eb", "#374151"),
+            text_color=("#111827", "#e5e7eb"))
+        self.theme_menu.set(next((k for k, v in THEMES.items() if v == self.theme),
+                                 "Как в Windows"))
+        self.theme_menu.pack(side="right", padx=10)
+        ctk.CTkLabel(head, text="Тема:", text_color=MUTED, font=self.font).pack(side="right")
 
         # left column: mode, drop zone, files, actions
         left = ctk.CTkFrame(root, fg_color="transparent")
@@ -410,8 +429,10 @@ class App:
         start_mode = settings.get("mode", "auto")
         self.mode = ctk.CTkSegmentedButton(
             mode_box, values=list(MODES), font=self.font, command=self.on_mode,
-            selected_color=ACCENT, selected_hover_color=ACCENT)
-        self.mode.set(next(k for k, v in MODES.items() if v == start_mode))
+            selected_color=ACCENT, selected_hover_color=ACCENT,
+            unselected_color=("#6b7280", "#374151"),
+            unselected_hover_color=("#4b5563", "#4b5563"))
+        self.mode.set(next((k for k, v in MODES.items() if v == start_mode), "Авто"))
         self.mode.grid(row=0, column=1, padx=14, pady=(12, 4), sticky="e")
         self.mode_hint = ctk.CTkLabel(mode_box, text="", text_color=MUTED, anchor="w",
                                       justify="left", font=self.font_small, wraplength=560)
@@ -507,6 +528,7 @@ class App:
 
     def save_settings(self):
         data = {"mode": MODES[self.mode.get()], "geometry": self.root.geometry(),
+                "theme": self.theme,
                 "keys": self.keys}
         try:
             SETTINGS.write_text(json.dumps(data), encoding="utf-8")
@@ -521,6 +543,11 @@ class App:
         self.root.destroy()
 
     # ---------- files ----------
+    def on_theme(self, label: str):
+        self.theme = THEMES[label]
+        ctk.set_appearance_mode(self.theme)
+        self.save_settings()
+
     def open_keys(self, first_run: bool = False):
         if self.busy:
             messagebox.showinfo("Транскрибатор", "Дождитесь окончания распознавания.")
@@ -529,8 +556,8 @@ class App:
 
     def missing_key(self, lang: str) -> str | None:
         if lang == "ky" and not os.getenv("GEMINI_API_KEY"):
-            return "Для кыргызского нужен ключ Gemini."
-        if lang == "auto" and not any(os.getenv(p["env"]) for p in PROVIDERS):
+            return "Для режима «Кыргызский и смесь» нужен ключ Gemini."
+        if lang != "ky" and not any(os.getenv(p["env"]) for p in PROVIDERS):
             return "Нужен хотя бы один ключ, например Groq."
         return None
 
@@ -747,7 +774,6 @@ class App:
 
 
 def main():
-    ctk.set_appearance_mode("system")
     root = Window()
     App(root)
     root.mainloop()

@@ -428,7 +428,7 @@ def transcribe(audio_path: str, lang: str, api_key: str, verbose: bool = True,
             if not gemini_key:
                 raise RuntimeError("Для кыргызского нужен ключ Gemini.")
             text = transcribe_gemini(ffmpeg, opus_path, gemini_key, [["ky-KG"], []], progress)
-            return f"Язык: кыргызский\n\n{text}" if text else ""
+            return f"Режим: кыргызский и смесь языков\n\n{text}" if text else ""
 
         if not (groq_key or gemini_key or api_key):
             raise RuntimeError("Не задан ни один ключ API (Groq, Gemini или Yandex).")
