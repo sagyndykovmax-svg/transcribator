@@ -54,17 +54,26 @@ class DealsTest(unittest.TestCase):
         got = deals.parse_tickets({"data": [good, {"price": 1}]}, True)
         self.assertEqual([(t.price, t.departure) for t in got], [(90, "2027-01-15")])
 
+    def test_return_transfers_count(self):
+        item = {"destination": "IST", "price": 90, "departure_at": "2027-01-15",
+                "transfers": 0, "return_transfers": 1}
+        self.assertEqual(deals.parse_tickets({"data": [item]}, False)[0].transfers, 1)
+
+    def test_cyrillic_link_is_escaped_once(self):
+        t = Ticket("НЫН", True, 22, "2027-01-09", link="/search/BSZНЫН1?a=x%7Cy&b=1")
+        self.assertIn("/search/BSZ%D0%9D%D0%AB%D0%9D1?a=x%7Cy&amp;b=1", bot.format_ticket(t, {}))
+
     def test_fetch_survives_partial_failure_only(self):
         with patch.object(deals, "fetch_month",
                           side_effect=[deals.ApiError("x")] + [[ticket(90)]] * 11):
-            self.assertEqual(deals.fetch_all("t", "FRU", DAY), [ticket(90)])
+            self.assertEqual(deals.fetch_all("t", "BSZ", DAY), [ticket(90)])
         with patch.object(deals, "fetch_month", side_effect=deals.ApiError("x")):
-            self.assertRaises(deals.ApiError, deals.fetch_all, "t", "FRU", DAY)
+            self.assertRaises(deals.ApiError, deals.fetch_all, "t", "BSZ", DAY)
 
     def test_token_only_in_header(self):
         response = Mock(status_code=200, json=lambda: {"success": True, "data": []})
         with patch.object(deals.requests, "get", return_value=response) as get:
-            deals.fetch_month("secret", "FRU", "2027-01", True)
+            deals.fetch_month("secret", "BSZ", "2027-01", True)
         self.assertNotIn("secret", str(get.call_args.kwargs["params"]))
         self.assertEqual(get.call_args.kwargs["headers"], {"X-Access-Token": "secret"})
 

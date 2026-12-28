@@ -6,6 +6,7 @@ import html
 import logging
 import os
 from pathlib import Path
+from urllib.parse import quote
 
 from dotenv import load_dotenv
 from telegram import Update
@@ -23,7 +24,7 @@ logger = logging.getLogger(__name__)
 # httpx logs every request URL, which includes the bot token
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-ORIGIN = "FRU"
+ORIGIN = "BSZ"  # Bishkek; the API rejects the old code FRU
 CHECK_EVERY = 4 * 60 * 60  # seconds
 MAX_PER_MESSAGE = 10
 DEFAULT_LIMIT = 0  # USD, 0 = off
@@ -56,7 +57,9 @@ def format_ticket(t: deals.Ticket, names: dict, usual: float | None = None) -> s
         text += f" (обычно ${usual:.0f}, −{100 * (1 - t.price / usual):.0f}%)"
     text += "\n" + html.escape(", ".join(details))
     if t.link:
-        text += f'\n<a href="{html.escape(deals.SITE_URL + t.link)}">Открыть на Aviasales</a>'
+        # Links can contain Cyrillic airport codes and already escaped parts
+        url = deals.SITE_URL + quote(t.link, safe="/?&=%")
+        text += f'\n<a href="{html.escape(url)}">Открыть на Aviasales</a>'
     return text
 
 

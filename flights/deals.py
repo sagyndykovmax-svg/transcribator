@@ -42,7 +42,7 @@ class Ticket:
     price: float
     departure: str
     return_: str = ""
-    transfers: int | None = None
+    transfers: int | None = None  # both directions together
     link: str = ""
 
 
@@ -73,6 +73,12 @@ def months_from(today: dt.date, count: int) -> list[str]:
     return [f"{m // 12}-{m % 12 + 1:02d}" for m in range(start, start + count)]
 
 
+def count_transfers(item: dict) -> int | None:
+    if item.get("transfers") is None:
+        return None
+    return item["transfers"] + (item.get("return_transfers") or 0)
+
+
 def parse_tickets(payload: dict, one_way: bool) -> list[Ticket]:
     tickets = []
     for item in payload.get("data") or []:
@@ -83,7 +89,7 @@ def parse_tickets(payload: dict, one_way: bool) -> list[Ticket]:
                 price=float(item["price"]),
                 departure=item["departure_at"][:10],
                 return_=(item.get("return_at") or "")[:10],
-                transfers=item.get("transfers"),
+                transfers=count_transfers(item),
                 link=item.get("link") or "",
             )
         except (KeyError, TypeError, ValueError):
@@ -109,6 +115,7 @@ def fetch_month(token: str, origin: str, month: str, one_way: bool) -> list[Tick
     if response.status_code in (401, 403):
         raise ApiError("Travelpayouts не принял токен, проверьте TRAVELPAYOUTS_TOKEN")
     if response.status_code != 200:
+        logger.warning("HTTP %d: %s", response.status_code, response.text[:200])
         raise ApiError(f"Travelpayouts ответил кодом {response.status_code}")
     try:
         payload = response.json()
