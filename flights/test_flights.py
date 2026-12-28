@@ -70,6 +70,11 @@ class DealsTest(unittest.TestCase):
         with patch.object(deals, "fetch_month", side_effect=deals.ApiError("x")):
             self.assertRaises(deals.ApiError, deals.fetch_all, "t", "BSZ", DAY)
 
+    def test_domestic_flights_are_skipped(self):
+        with patch.object(deals, "fetch_month",
+                          return_value=[ticket(22, "НЫН"), ticket(40, "OSS"), ticket(90)]):
+            self.assertEqual(deals.fetch_all("t", "BSZ", DAY), [ticket(90)])
+
     def test_token_only_in_header(self):
         response = Mock(status_code=200, json=lambda: {"success": True, "data": []})
         with patch.object(deals.requests, "get", return_value=response) as get:
@@ -99,6 +104,22 @@ class DealsTest(unittest.TestCase):
                 asyncio.run(bot.check(app))
             asyncio.run(bot.check(app))
         self.assertEqual(app.bot.send_message.await_count, 2)
+
+    def test_new_limit_triggers_a_check(self):
+        async def scenario():
+            app = self.app()
+            app.bot_data["wake"] = asyncio.Event()
+            with patch.object(bot, "check", AsyncMock()) as check:
+                watcher = asyncio.create_task(bot.watch(app))
+                await asyncio.sleep(0.01)
+                self.assertEqual(check.await_count, 1)
+                await bot.cmd_limit(Mock(message=Mock(reply_text=AsyncMock())),
+                                    Mock(args=["80"], bot_data=app.bot_data))
+                await asyncio.sleep(0.01)
+                self.assertEqual(check.await_count, 2)
+                watcher.cancel()
+        asyncio.run(scenario())
+        self.assertEqual(deals.get_setting(self.db, "limit", 0), 80)
 
     def test_only_owner_is_answered(self):
         app = bot.build_app("1:a", "t", 42, ":memory:")

@@ -14,6 +14,9 @@ API_URL = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates"
 CITIES_URL = "https://api.travelpayouts.com/data/ru/cities.json"
 SITE_URL = "https://www.aviasales.com"
 
+# Cities in Kyrgyzstan: domestic flights are always cheap and would crowd out the rest
+DOMESTIC = {"BSZ", "OSS", "IKG", "IKU", "НЫН", "ДЖБ", "БАТ", "ИФА", "ТЛС", "КЗМ", "КРФ"}
+
 MONTHS_AHEAD = 6
 HISTORY_DAYS = 60       # how far back the "usual" price looks
 MIN_HISTORY_DAYS = 7    # days of data needed before a price can be called unusual
@@ -136,7 +139,7 @@ def cheapest_by_destination(tickets: list[Ticket]) -> list[Ticket]:
 
 
 def fetch_all(token: str, origin: str, today: dt.date) -> list[Ticket]:
-    """Cheapest ticket per destination and type. Fails only if every request failed."""
+    """Cheapest ticket abroad per destination and type. Fails only if every request failed."""
     tickets, error, succeeded = [], None, False
     for month in months_from(today, MONTHS_AHEAD):
         for one_way in (True, False):
@@ -148,7 +151,7 @@ def fetch_all(token: str, origin: str, today: dt.date) -> list[Ticket]:
                 error = e
     if not succeeded:
         raise error
-    return cheapest_by_destination(tickets)
+    return cheapest_by_destination([t for t in tickets if t.destination not in DOMESTIC])
 
 
 def fetch_city_names() -> dict[str, str]:

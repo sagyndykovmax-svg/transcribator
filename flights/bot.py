@@ -17,6 +17,8 @@ from telegram.ext import Application, ApplicationBuilder, CommandHandler, Contex
 import deals
 
 HERE = Path(__file__).parent
+# systemd sets STATE_DIRECTORY; a local run keeps the database next to the code
+DATA_DIR = Path(os.getenv("STATE_DIRECTORY", HERE))
 load_dotenv(HERE / ".env")
 
 logging.basicConfig(format="%(asctime)s [%(levelname)s] %(message)s", level=logging.INFO)
@@ -27,12 +29,12 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 ORIGIN = "BSZ"  # Bishkek; the API rejects the old code FRU
 CHECK_EVERY = 4 * 60 * 60  # seconds
 MAX_PER_MESSAGE = 10
-DEFAULT_LIMIT = 0  # USD, 0 = off
+DEFAULT_LIMIT = 100  # USD, 0 = off
 DEFAULT_DROP = 30  # percent below the usual price
 BISHKEK = dt.timezone(dt.timedelta(hours=6))
 
 HELP = (
-    "Слежу за дешёвыми билетами из Бишкека на 6 месяцев вперёд, проверяю каждые 4 часа.\n\n"
+    "Слежу за дешёвыми билетами из Бишкека за границу на 6 месяцев вперёд, проверяю каждые 4 часа.\n\n"
     "/top — самые дешёвые билеты сейчас\n"
     "/limit 100 — сообщать обо всём не дороже $100 (/limit 0 — выключить)\n"
     "/drop 30 — сообщать, если цена на 30% ниже обычной\n\n"
@@ -101,17 +103,24 @@ async def watch(app: Application) -> None:
                     failing = True
                 except TelegramError:
                     logger.exception("Could not report the failure")
-        await asyncio.sleep(CHECK_EVERY)
+        wake = app.bot_data["wake"]
+        try:
+            await asyncio.wait_for(wake.wait(), CHECK_EVERY)
+        except asyncio.TimeoutError:  # not the builtin before Python 3.11
+            pass
+        wake.clear()
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(HELP)
+    context.bot_data["wake"].set()  # the bot could not write here before /start
 
 
 async def cmd_show_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"Ваш Telegram ID: {update.effective_user.id}\n"
-        "Впишите его в OWNER_ID в файле .env и перезапустите бота."
+        "Впишите его в OWNER_ID и перезапустите бота "
+        "(на сервере — ещё раз запустите install.sh)."
     )
 
 
@@ -144,6 +153,7 @@ async def cmd_limit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(f"Порог сейчас: {state}. Изменить: /limit 100")
         return
     deals.set_setting(db, "limit", value)
+    context.bot_data["wake"].set()
     await update.message.reply_text(
         f"Сообщу обо всём не дороже ${value}." if value else "Порог по цене выключен.")
 
@@ -155,10 +165,20 @@ async def cmd_drop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(f"Скидка сейчас: от {current:.0f}%. Изменить: /drop 30")
         return
     deals.set_setting(db, "drop", value)
+    context.bot_data["wake"].set()
     await update.message.reply_text(f"Сообщу, если цена ниже обычной на {value}% и больше.")
 
 
 async def start_watching(app: Application) -> None:
+    try:
+        await app.bot.set_my_commands([
+            ("top", "Самые дешёвые билеты сейчас"),
+            ("limit", "Порог цены, например /limit 100"),
+            ("drop", "Скидка от обычной цены, например /drop 30"),
+            ("help", "Как это работает"),
+        ])
+    except TelegramError:
+        logger.exception("Could not set the command menu")
     app.bot_data["watcher"] = asyncio.create_task(watch(app))
 
 
@@ -174,7 +194,8 @@ def build_app(bot_token: str, api_token: str, owner: int | None, db_path: str) -
         app.add_handler(CommandHandler("start", cmd_show_id))
         return app
     app = builder.post_init(start_watching).post_stop(stop_watching).build()
-    app.bot_data.update(owner=owner, token=api_token, db=deals.open_db(db_path), names={})
+    app.bot_data.update(owner=owner, token=api_token, db=deals.open_db(db_path), names={},
+                        wake=asyncio.Event())
     only_owner = filters.User(owner) & filters.ChatType.PRIVATE
     for name, handler in [("start", cmd_start), ("help", cmd_start), ("top", cmd_top),
                           ("limit", cmd_limit), ("drop", cmd_drop)]:
@@ -187,11 +208,11 @@ def main() -> None:
     api_token = os.getenv("TRAVELPAYOUTS_TOKEN")
     owner = os.getenv("OWNER_ID")
     if not bot_token:
-        raise SystemExit("FLIGHTS_BOT_TOKEN не задан в flights/.env")
+        raise SystemExit("FLIGHTS_BOT_TOKEN не задан")
     if owner and not api_token:
-        raise SystemExit("TRAVELPAYOUTS_TOKEN не задан в flights/.env")
+        raise SystemExit("TRAVELPAYOUTS_TOKEN не задан")
     build_app(bot_token, api_token or "", int(owner) if owner else None,
-              str(HERE / "prices.db")).run_polling(drop_pending_updates=True)
+              str(DATA_DIR / "prices.db")).run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
